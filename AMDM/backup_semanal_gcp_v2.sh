@@ -21,6 +21,9 @@ RETRY_DELAY=3600
 MAX_RETRIES=3
 PARALLEL_THRESHOLD="10T"   # Slicing solo para archivos > 60GB
 
+# --- OPTIMIZACIÓN COSTOS GCP ---
+BUNDLE_BY_SERVER=true  # Empaqueta archivos por servidor (20.101, 20.104, etc.) para reducir operaciones Class A
+
 # --- CONFIG SMTP CORPORATIVO ---
 SMTP_ACCOUNT="respaldos@asistencial.com.uy"
 SMTP_HOST="mail.asistencial.com.uy"
@@ -279,6 +282,75 @@ copy_gcp() {
     return 1
 }
 
+# --- Nueva función: Procesar por servidor (optimización costos) ---
+process_by_server() {
+    # Agrupar archivos por prefijo de servidor (20.101, 20.104, 20.50, 20.51)
+    declare -A server_groups
+    
+    for f in "${FILES[@]}"; do
+        file_name=$(basename "$f")
+        # Extraer prefijo del servidor (ej: 20.101 de 20.101_master_20260322_0005.bak)
+        server_prefix=$(echo "$file_name" | cut -d'_' -f1)
+        server_groups["$server_prefix"]+="$f "
+    done
+    
+    log "Servidores encontrados: ${!server_groups[*]}"
+    
+    # Procesar cada grupo de servidor
+    for server in "${!server_groups[@]}"; do
+        log "=== Procesando servidor: $server ==="
+        
+        # Crear lista de archivos para este servidor
+        server_files=(${server_groups[$server]})
+        tar_name="${server}_backup_${DATE}.tar.gz"
+        tar_path="$TEMP_DIR/$tar_name"
+        
+        log "Archivos en $server: ${#server_files[@]}"
+        
+        # Crear tar del grupo
+        if tar -czf "$tar_path" -C "$ORIGEN" "${server_files[@]##*/}"; then
+            log "✅ Tar creado: $tar_name (${#server_files[@]} archivos)"
+            
+            # Calcular hash del tar
+            tar_hash=$(compute_hash "$tar_path")
+            echo "$tar_hash,$tar_path" >> "$HASH_FILE"
+            
+            # Subir tar a GCP
+            if copy_gcp "$tar_path" "$BUCKET/$DATE"; then
+                # Marcar todos los archivos del grupo como OK
+                for f in "${server_files[@]}"; do
+                    file_name=$(basename "$f")
+                    awk -v fn="$file_name" 'BEGIN{found=0} $0 ~ "^"fn {$0=fn",OK"; found=1} {print}' "$STATE_FILE" > "${STATE_FILE}.tmp"
+                    [[ ! -f "${STATE_FILE}.tmp" ]] || mv "${STATE_FILE}.tmp" "$STATE_FILE"
+                    echo "$file_name,OK" >> "$SUMMARY_FILE"
+                done
+                log "✅ Grupo $server subido exitosamente"
+            else
+                # Marcar como FAILED
+                for f in "${server_files[@]}"; do
+                    file_name=$(basename "$f")
+                    awk -v fn="$file_name" 'BEGIN{found=0} $0 ~ "^"fn {$0=fn",FAILED"; found=1} {print}' "$STATE_FILE" > "${STATE_FILE}.tmp"
+                    [[ ! -f "${STATE_FILE}.tmp" ]] || mv "${STATE_FILE}.tmp" "$STATE_FILE"
+                    echo "$file_name,FAILED" >> "$SUMMARY_FILE"
+                done
+                log "❌ Error subiendo grupo $server"
+            fi
+            
+            # Limpiar tar
+            rm -f "$tar_path"
+        else
+            log "❌ Error creando tar para $server"
+            # Marcar como FAILED
+            for f in "${server_files[@]}"; do
+                file_name=$(basename "$f")
+                awk -v fn="$file_name" 'BEGIN{found=0} $0 ~ "^"fn {$0=fn",FAILED"; found=1} {print}' "$STATE_FILE" > "${STATE_FILE}.tmp"
+                [[ ! -f "${STATE_FILE}.tmp" ]] || mv "${STATE_FILE}.tmp" "$STATE_FILE"
+                echo "$file_name,FAILED" >> "$SUMMARY_FILE"
+            done
+        fi
+    done
+}
+
 process_file() {
     local src="$1"
     local dst="$TEMP_DIR/$(basename "$src")"
@@ -303,9 +375,15 @@ process_file() {
 gsutil mb -p "$GCP_PROJECT" "$BUCKET/$DATE" 2>/dev/null
 
 # --- Procesar archivos ---
-for f in "${FILES[@]}"; do
-    process_file "$f"
-done
+if [[ "$BUNDLE_BY_SERVER" == "true" ]]; then
+    log "=== MODO OPTIMIZADO: Empaquetando por servidor para reducir costos GCP ==="
+    process_by_server
+else
+    log "=== MODO INDIVIDUAL: Procesando archivos uno por uno ==="
+    for f in "${FILES[@]}"; do
+        process_file "$f"
+    done
+fi
 
 # --- Generación de reporte final ---
 FILES_TOTAL=$(grep -c "," "$STATE_FILE")
@@ -326,6 +404,7 @@ cat <<EOF > "$REPORT_FILE"
 🖥️ Servidor origen: $ORIGEN
 📂 Directorio temporal: $TEMP_DIR
 🖧 Host: $(hostname)
+💰 Modo optimización costos: ${BUNDLE_BY_SERVER:-false}
 
 ------------------------------------------------------------
 📁 ARCHIVOS PROCESADOS

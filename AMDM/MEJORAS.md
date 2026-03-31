@@ -124,6 +124,30 @@ Además del script actualizado:
 - [ ] Agregar notificación Slack como alternativa al mail
 - [ ] Implementar compresión de archivos (si se requiere)
 
+### 💰 OPTIMIZACIÓN DE COSTOS GCP (NUEVO)
+
+**Objetivo**: Minimizar operaciones Regional Standard Class A (PUT, COPY, etc.) en GCP Storage.
+
+**Contexto actual**:
+- ~50+ archivos .bak por ejecución semanal
+- Tamaños: 892K - 866G (muy variados)
+- Costo estimado: 50+ operaciones Class A por backup
+
+**Estrategia recomendada**: Empaquetar por servidor (20.101, 20.104, etc.) en tars separados.
+- Reduce operaciones: 4 tars en lugar de 50+ archivos
+- Mantiene acceso individual: Se pueden extraer archivos específicos del tar
+- Tamaños manejables: Evita tars de 1.5T
+
+**Implementación**:
+- Variable `BUNDLE_BY_SERVER=true`
+- Crear tar por prefijo (20.101_*.bak → 20.101_backup_YYYYMMDD.tar.gz)
+- Subir 4 tars en lugar de 50+ archivos
+- Costo: 4 operaciones Class A + metadata (vs. 50+)
+
+**Alternativas**:
+- Si acceso individual es crítico: Mantener individual pero usar `gsutil -m cp` para parallel upload (reduce tiempo, no operaciones)
+- Lifecycle: Configurar eliminación automática después de 30 días
+
 ---
 
 ## 🧪 CÓMO PROBAR
